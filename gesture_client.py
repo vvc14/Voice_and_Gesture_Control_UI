@@ -111,6 +111,11 @@ GCOLORS = {
     "none":        (160, 160, 160), # grey
 }
 
+# ── Test overlay settings ────────────────────────────────────────────────
+TAP_MARKER_LIFETIME  = 2.0    # seconds to show tap markers
+DRAG_TRAIL_LIFETIME  = 2.0    # seconds to show drag trail after release
+MARKER_RADIUS        = 12     # crosshair marker size in pixels
+
 
 def ensure_model() -> str:
     MODEL_DIR.mkdir(parents=True, exist_ok=True)
@@ -138,6 +143,124 @@ def _palm(lm):
 # ═════════════════════════════════════════════════════════════════════════════
 #  GESTURE ENGINE v4 — Different-Finger Approach
 # ═════════════════════════════════════════════════════════════════════════════
+# ═════════════════════════════════════════════════════════════════════════════
+#  TEST OVERLAY — Tap markers + Drag trails
+# ═════════════════════════════════════════════════════════════════════════════
+class TestOverlay:
+    """Tracks tap markers and drag trails for visual testing."""
+
+    def __init__(self):
+        # Tap markers: list of (x_norm, y_norm, timestamp, gesture_type)
+        self.tap_markers: list[tuple[float, float, float, str]] = []
+        # Drag trail: list of (x_norm, y_norm) points during active drag
+        self.drag_points: list[tuple[float, float]] = []
+        # Finished drag trails: list of (points_list, end_timestamp)
+        self.finished_trails: list[tuple[list[tuple[float, float]], float]] = []
+        self.dragging = False
+
+    def on_tap(self, x: float, y: float, gesture_type: str = "tap"):
+        """Record a tap/double_tap at normalised (x, y)."""
+        self.tap_markers.append((x, y, time.monotonic(), gesture_type))
+
+    def on_drag_start(self, x: float, y: float):
+        """Start a new drag trail."""
+        self.drag_points = [(x, y)]
+        self.dragging = True
+
+    def on_drag_update(self, x: float, y: float):
+        """Add a point to the current drag trail."""
+        if self.dragging:
+            self.drag_points.append((x, y))
+
+    def on_drag_end(self):
+        """Finish the current drag trail (it will persist for DRAG_TRAIL_LIFETIME)."""
+        if self.drag_points:
+            self.finished_trails.append((list(self.drag_points), time.monotonic()))
+        self.drag_points = []
+        self.dragging = False
+
+    def draw(self, frame, fw: int, fh: int):
+        """Draw all active markers and trails onto the frame."""
+        now = time.monotonic()
+
+        # ── Expired cleanup ──────────────────────────────────────────
+        self.tap_markers = [
+            m for m in self.tap_markers if now - m[2] < TAP_MARKER_LIFETIME
+        ]
+        self.finished_trails = [
+            t for t in self.finished_trails if now - t[1] < DRAG_TRAIL_LIFETIME
+        ]
+
+        # ── Draw finished drag trails (fading) ───────────────────────
+        for trail_pts, end_t in self.finished_trails:
+            age = now - end_t
+            alpha = max(0.0, 1.0 - age / DRAG_TRAIL_LIFETIME)
+            self._draw_trail(frame, trail_pts, fw, fh, alpha)
+
+        # ── Draw active drag trail ───────────────────────────────────
+        if self.dragging and len(self.drag_points) > 1:
+            self._draw_trail(frame, self.drag_points, fw, fh, 1.0)
+
+        # ── Draw tap markers ─────────────────────────────────────────
+        for mx, my, t, gtype in self.tap_markers:
+            age = now - t
+            alpha = max(0.0, 1.0 - age / TAP_MARKER_LIFETIME)
+            px = int(mx * fw)
+            py = int(my * fh)
+
+            if gtype == "double_tap":
+                col = (0, 165, 255)  # orange
+                label = "DBL"
+            else:
+                col = (0, 255, 255)  # cyan/yellow
+                label = "TAP"
+
+            # Fade by adjusting colour intensity
+            c = tuple(int(v * alpha) for v in col)
+
+            # Crosshair
+            r = MARKER_RADIUS
+            cv2.line(frame, (px - r, py), (px + r, py), c, 2, cv2.LINE_AA)
+            cv2.line(frame, (px, py - r), (px, py + r), c, 2, cv2.LINE_AA)
+            cv2.circle(frame, (px, py), r, c, 1, cv2.LINE_AA)
+
+            # Coordinate text
+            coord_text = f"{label} ({mx:.3f}, {my:.3f})"
+            cv2.putText(frame, coord_text, (px + r + 4, py - 4),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.4, c, 1, cv2.LINE_AA)
+
+    def _draw_trail(self, frame, pts, fw, fh, alpha):
+        """Draw a polyline trail with thickness and glow."""
+        if len(pts) < 2:
+            return
+        pixel_pts = [(int(x * fw), int(y * fh)) for x, y in pts]
+
+        # Main line (green, fading)
+        col = tuple(int(v * alpha) for v in (0, 255, 0))
+        for i in range(len(pixel_pts) - 1):
+            cv2.line(frame, pixel_pts[i], pixel_pts[i + 1], col, 3, cv2.LINE_AA)
+
+        # Start dot (blue)
+        sc = tuple(int(v * alpha) for v in (255, 200, 0))
+        cv2.circle(frame, pixel_pts[0], 6, sc, -1, cv2.LINE_AA)
+
+        # End dot (red)
+        ec = tuple(int(v * alpha) for v in (0, 0, 255))
+        cv2.circle(frame, pixel_pts[-1], 6, ec, -1, cv2.LINE_AA)
+
+        # Distance label at end
+        if len(pts) >= 2:
+            total_dist = sum(
+                math.sqrt((pts[i+1][0] - pts[i][0])**2 + (pts[i+1][1] - pts[i][1])**2)
+                for i in range(len(pts) - 1)
+            )
+            dist_text = f"{total_dist:.3f}"
+            ep = pixel_pts[-1]
+            tc = tuple(int(v * alpha) for v in (0, 255, 0))
+            cv2.putText(frame, dist_text, (ep[0] + 8, ep[1] - 8),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.45, tc, 1, cv2.LINE_AA)
+
+
 class GestureEngine:
     """
     SIMPLE gesture mapping:
@@ -187,6 +310,10 @@ class GestureEngine:
         self.gtype     = "none"
         self.gstate    = "idle"
 
+        # Cursor — always tracks index finger tip (normalised 0-1)
+        self.cursor_x  = 0.5
+        self.cursor_y  = 0.5
+
         # Ghost prevention — cooldown after double_tap
         self._dbl_cooldown_until = 0.0
 
@@ -194,13 +321,20 @@ class GestureEngine:
         self._flash_label = ""
         self._flash_until = 0.0
 
+        # Test overlay
+        self.overlay = TestOverlay()
+
     def update(self, lm: list) -> dict:
         now = time.monotonic()
 
         thumb  = lm[THUMB_TIP]
         index  = lm[INDEX_TIP]
         middle = lm[MIDDLE_TIP]
-        px, py = _palm(lm)
+
+        # ── Cursor always follows index finger tip ───────────────────
+        ix, iy = index.x, index.y
+        self.cursor_x = ix
+        self.cursor_y = iy
 
         # ── Raw distances ────────────────────────────────────────────
         self.idx_dist = _dist(thumb, index)
@@ -218,8 +352,8 @@ class GestureEngine:
         elif self.mid_pinched and self.mid_dist > PINCH_EXIT:
             self.mid_pinched = False
 
-        # ── Velocity trail ───────────────────────────────────────────
-        self._trail.append((px, py, now))
+        # ── Velocity trail (index finger tip) ────────────────────────
+        self._trail.append((ix, iy, now))
 
         # ── Reset per-frame ──────────────────────────────────────────
         self.frame_dx = 0.0
@@ -236,7 +370,7 @@ class GestureEngine:
                 self._enter_mid_pinch(now)
             elif self.idx_pinched and now > self._dbl_cooldown_until:
                 # Index finger pinch started (ghost-prevention check)
-                self._enter_idx_pinch(now, px, py)
+                self._enter_idx_pinch(now, ix, iy)
 
         elif self.state == self.S_MID_PINCH:
             self.dur_ms = (now - self.pinch_t0) * 1000
@@ -254,6 +388,8 @@ class GestureEngine:
                     self.tap_count = 2
                     self._flash("DOUBLE TAP", now)
                     self._log("double_tap")
+                    # Record tap marker at middle finger position
+                    self.overlay.on_tap(middle.x, middle.y, "double_tap")
                     # Ghost prevention: ignore index for DOUBLE_TAP_COOL
                     self._dbl_cooldown_until = now + DOUBLE_TAP_COOL
                 else:
@@ -266,13 +402,13 @@ class GestureEngine:
             self.dur_ms = (now - self.pinch_t0) * 1000
 
             if self.idx_pinched:
-                # Still pinching index — track movement
+                # Still pinching index — track index finger movement
                 if self.prev_palm is not None:
-                    self.frame_dx = px - self.prev_palm[0]
-                    self.frame_dy = py - self.prev_palm[1]
+                    self.frame_dx = ix - self.prev_palm[0]
+                    self.frame_dy = iy - self.prev_palm[1]
                     fm = math.sqrt(self.frame_dx**2 + self.frame_dy**2)
                     self.cum_move += fm
-                self.prev_palm = (px, py)
+                self.prev_palm = (ix, iy)
 
                 if self.cum_move > DRAG_DEADZONE:
                     self.moved = True
@@ -280,6 +416,8 @@ class GestureEngine:
                 if self.moved:
                     self.gtype  = "pinch_drag"
                     self.gstate = "active"
+                    # Record drag trail point (index finger position)
+                    self.overlay.on_drag_update(ix, iy)
                 elif self.dur_ms > HOLD_MIN_MS:
                     self.gtype  = "pinch_hold"
                     self.gstate = "active"
@@ -297,6 +435,7 @@ class GestureEngine:
                     self.gstate = "end"
                     self._flash("FLICK", now)
                     self._log("pinch_flick")
+                    self.overlay.on_drag_end()
 
                 elif dur_s < TAP_MAX_TIME and not self.moved:
                     self.gtype    = "tap"
@@ -304,11 +443,14 @@ class GestureEngine:
                     self.tap_count = 1
                     self._flash("TAP", now)
                     self._log("tap")
+                    # Record tap marker at index finger position
+                    self.overlay.on_tap(index.x, index.y, "tap")
 
                 elif self.moved:
                     self.gtype  = "pinch_drag"
                     self.gstate = "end"
                     self._log("pinch_drag end")
+                    self.overlay.on_drag_end()
 
                 else:
                     self.gtype  = "pinch_hold"
@@ -321,14 +463,15 @@ class GestureEngine:
         return self._payload(lm)
 
     # ── Transitions ──────────────────────────────────────────────────────
-    def _enter_idx_pinch(self, now, px, py):
+    def _enter_idx_pinch(self, now, ix, iy):
         self.state     = self.S_IDX_PINCH
         self.pinch_t0  = now
-        self.prev_palm = (px, py)
+        self.prev_palm = (ix, iy)
         self.cum_move  = 0.0
         self.moved     = False
         self._trail.clear()
-        self._trail.append((px, py, now))
+        self._trail.append((ix, iy, now))
+        self.overlay.on_drag_start(ix, iy)  # prepare drag start point
         self.gtype  = "pinch_hold"
         self.gstate = "start"
 
@@ -377,31 +520,53 @@ class GestureEngine:
         return {
             "event_id":  f"evt_{uuid.uuid4().hex[:12]}",
             "timestamp": datetime.now(timezone.utc).isoformat(),
+            "success":   True,
             "gesture": {
                 "type":  self.gtype,
                 "state": self.gstate,
+                "confidence": 1.0 - min(self.idx_dist, self.mid_dist),
+                "handedness": "Right",
+                "target_element_id": None,
                 "tracking_data": {
                     "landmarks": [
-                        {"x": round(l.x, 5), "y": round(l.y, 5)} for l in lm
+                        {"id": i, "x": round(l.x, 5), "y": round(l.y, 5),
+                         "z": round(l.z, 5)} for i, l in enumerate(lm)
                     ],
+                    "world_coordinates": {
+                        "x": round(lm[INDEX_TIP].x, 5),
+                        "y": round(lm[INDEX_TIP].y, 5),
+                        "z": round(lm[INDEX_TIP].z, 5),
+                    },
                 },
                 "interaction_data": {
                     "pinch_status": {
-                        "index_pinched":  self.idx_pinched,
-                        "middle_pinched": self.mid_pinched,
-                        "index_dist":     round(self.idx_dist, 5),
-                        "middle_dist":    round(self.mid_dist, 5),
+                        "is_pinched":     self.idx_pinched or self.mid_pinched,
+                        "pinch_strength": round(max(0.0, 1.0 - self.idx_dist / PINCH_EXIT), 4),
+                        "pinch_distance": round(self.idx_dist, 5),
                     },
                     "movement": {
+                        "origin":  {"x": round(self.cursor_x, 5),
+                                    "y": round(self.cursor_y, 5)},
+                        "current": {"x": round(self.cursor_x, 5),
+                                    "y": round(self.cursor_y, 5)},
                         "delta": {
                             "dx": round(self.frame_dx, 5),
                             "dy": round(self.frame_dy, 5),
-                        }
+                        },
+                        "velocity": {
+                            "vx": round(self.frame_dx * 1000, 2),
+                            "vy": round(self.frame_dy * 1000, 2),
+                        },
                     },
-                    "tap_count":   self.tap_count,
-                    "duration_ms": round(self.dur_ms, 1),
-                    "velocity":    round(self.vel, 4),
+                    "timing": {
+                        "duration_ms": round(self.dur_ms, 1),
+                        "tap_count":   self.tap_count,
+                    },
                 },
+            },
+            "cursor": {
+                "x": round(self.cursor_x, 5),
+                "y": round(self.cursor_y, 5),
             },
         }
 
@@ -514,6 +679,41 @@ def draw_hud(frame, eng: GestureEngine, fps: float):
                     cv2.FONT_HERSHEY_SIMPLEX, 2.0, col, 4, cv2.LINE_AA)
 
 
+def draw_cursor(frame, eng: GestureEngine):
+    """Draw a persistent cursor pointer at the index finger tip."""
+    fh, fw = frame.shape[:2]
+    cx = int(eng.cursor_x * fw)
+    cy = int(eng.cursor_y * fh)
+
+    # Outer glow ring
+    if eng.idx_pinched:
+        ring_col = (0, 0, 255)      # red when pinched
+        ring_r   = 18
+    else:
+        ring_col = (0, 255, 255)    # cyan when open
+        ring_r   = 14
+
+    cv2.circle(frame, (cx, cy), ring_r, ring_col, 2, cv2.LINE_AA)
+
+    # Crosshair lines extending beyond ring
+    ext = ring_r + 8
+    cv2.line(frame, (cx - ext, cy), (cx - ring_r - 2, cy), ring_col, 1, cv2.LINE_AA)
+    cv2.line(frame, (cx + ring_r + 2, cy), (cx + ext, cy), ring_col, 1, cv2.LINE_AA)
+    cv2.line(frame, (cx, cy - ext), (cx, cy - ring_r - 2), ring_col, 1, cv2.LINE_AA)
+    cv2.line(frame, (cx, cy + ring_r + 2), (cx, cy + ext), ring_col, 1, cv2.LINE_AA)
+
+    # Center dot
+    cv2.circle(frame, (cx, cy), 3, (255, 255, 255), -1, cv2.LINE_AA)
+
+    # Coordinate readout (top-right of cursor)
+    coord = f"({eng.cursor_x:.3f}, {eng.cursor_y:.3f})"
+    cv2.putText(frame, coord, (cx + ext + 4, cy - 4),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.38, ring_col, 1, cv2.LINE_AA)
+
+    # Also draw test overlay (tap markers + drag trails)
+    eng.overlay.draw(frame, fw, fh)
+
+
 # ═════════════════════════════════════════════════════════════════════════════
 #  MAIN LOOP
 # ═════════════════════════════════════════════════════════════════════════════
@@ -608,6 +808,7 @@ async def run():
             fps = 1.0 / (now - pt) if (now - pt) > 0 else 0
             pt  = now
 
+            draw_cursor(frame, eng)
             draw_hud(frame, eng, fps)
             cv2.imshow("Gesture Controller", frame)
             if cv2.waitKey(1) & 0xFF == 27:
